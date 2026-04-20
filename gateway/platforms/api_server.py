@@ -6,7 +6,7 @@ Exposes an HTTP server with endpoints:
 - POST /v1/responses               — OpenAI Responses API format (stateful via previous_response_id)
 - GET  /v1/responses/{response_id} — Retrieve a stored response
 - DELETE /v1/responses/{response_id} — Delete a stored response
-- GET  /v1/models                  — lists hermes-agent as an available model
+- GET  /v1/models                  — lists all models from configured providers (anthropic, local, etc.)
 - POST /v1/runs                    — start a run, returns run_id immediately (202)
 - GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
 - GET  /health                     — health check
@@ -671,6 +671,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_progress_callback=None,
         tool_start_callback=None,
         tool_complete_callback=None,
+        model_override: Optional[str] = None,
     ) -> Any:
         """
         Create an AIAgent instance using the gateway's runtime config.
@@ -679,13 +680,23 @@ class APIServerAdapter(BasePlatformAdapter):
         base_url, etc. from config.yaml / env vars.  Toolsets are resolved
         from config.yaml platform_toolsets.api_server (same as all other
         gateway platforms), falling back to the hermes-api-server default.
+
+        If *model_override* is provided and is not the generic ``hermes-agent``
+        alias, it is used as the model instead of the config default.  The
+        expected format is ``provider/model-id`` (e.g.
+        ``anthropic/claude-haiku-4-5``).
         """
         from run_agent import AIAgent
         from gateway.run import _resolve_runtime_agent_kwargs, _resolve_gateway_model, _load_gateway_config
         from hermes_cli.tools_config import _get_platform_tools
 
         runtime_kwargs = _resolve_runtime_agent_kwargs()
-        model = _resolve_gateway_model()
+        # Use model_override when it's a real provider/model-id, not the
+        # generic hermes-agent alias or an empty value.
+        if model_override and model_override not in ("hermes-agent", self._model_name, ""):
+            model = model_override
+        else:
+            model = _resolve_gateway_model()
 
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
@@ -746,25 +757,69 @@ class APIServerAdapter(BasePlatformAdapter):
         })
 
     async def _handle_models(self, request: "web.Request") -> "web.Response":
-        """GET /v1/models — return hermes-agent as an available model."""
+        """GET /v1/models — return available models from all configured providers.
+
+        Aggregates models from all configured providers (anthropic, local, etc.)
+        and exposes them with stable ids of the form ``provider/model-id``.
+        The generic ``hermes-agent`` alias is always included as a fallback.
+        """
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
 
-        return web.json_response({
-            "object": "list",
-            "data": [
-                {
-                    "id": self._model_name,
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "hermes",
-                    "permission": [],
-                    "root": self._model_name,
-                    "parent": None,
-                }
-            ],
-        })
+        _now = int(time.time())
+
+        # Collect provider/model-id pairs from configured providers.
+        # Ideally these would be queried dynamically from each provider;
+        # for now we expose the statically-known list derived from config.
+        _provider_models = []
+        try:
+            from gateway.run import _load_gateway_config
+            user_config = _load_gateway_config() or {}
+            providers = user_config.get("providers", {})
+            for provider_name, provider_cfg in providers.items():
+                if not isinstance(provider_cfg, dict):
+                    continue
+                for model_id in provider_cfg.get("models", []):
+                    if model_id:
+                        _provider_models.append(f"{provider_name}/{model_id}")
+        except Exception:
+            pass
+
+        # Fallback static list (used when config is unavailable or has no models)
+        if not _provider_models:
+            _provider_models = [
+                "anthropic/claude-haiku-4-5",
+                "anthropic/claude-sonnet-4-5",
+                "anthropic/claude-sonnet-4-6",
+                "anthropic/claude-opus-4-5",
+                "local/google_gemma-4-E4B-it-Q4_K_M.gguf",
+            ]
+
+        data = [
+            {
+                "id": mid,
+                "object": "model",
+                "created": _now,
+                "owned_by": "hermes",
+                "permission": [],
+                "root": mid,
+                "parent": None,
+            }
+            for mid in _provider_models
+        ]
+        # Always expose the generic hermes-agent alias
+        if self._model_name not in _provider_models:
+            data.append({
+                "id": self._model_name,
+                "object": "model",
+                "created": _now,
+                "owned_by": "hermes",
+                "permission": [],
+                "root": self._model_name,
+                "parent": None,
+            })
+        return web.json_response({"object": "list", "data": data})
 
     async def _handle_chat_completions(self, request: "web.Request") -> "web.Response":
         """POST /v1/chat/completions — OpenAI Chat Completions format."""
@@ -872,6 +927,10 @@ class APIServerAdapter(BasePlatformAdapter):
             # history already set from request body above
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
+        # Read the model field from the request — used for routing and echoed
+        # back in the response.  ``hermes-agent`` is the generic alias meaning
+        # "use whatever the config default is"; any other value is passed as a
+        # model_override to _create_agent so the right provider is selected.
         model_name = body.get("model", self._model_name)
         created = int(time.time())
 
@@ -932,6 +991,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 stream_delta_callback=_on_delta,
                 tool_progress_callback=_on_tool_progress,
                 agent_ref=agent_ref,
+                model_override=model_name,
             ))
 
             return await self._write_sse_chat_completion(
@@ -946,6 +1006,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 conversation_history=history,
                 ephemeral_system_prompt=system_prompt,
                 session_id=session_id,
+                model_override=model_name,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -2159,6 +2220,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_start_callback=None,
         tool_complete_callback=None,
         agent_ref: Optional[list] = None,
+        model_override: Optional[str] = None,
     ) -> tuple:
         """
         Create an agent and run a conversation in a thread executor.
@@ -2170,6 +2232,9 @@ class APIServerAdapter(BasePlatformAdapter):
         at ``agent_ref[0]`` before ``run_conversation`` begins.  This allows
         callers (e.g. the SSE writer) to call ``agent.interrupt()`` from
         another thread to stop in-progress LLM calls.
+
+        *model_override* is forwarded to ``_create_agent`` to select a
+        specific provider/model instead of the config default.
         """
         loop = asyncio.get_running_loop()
 
@@ -2181,6 +2246,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 tool_progress_callback=tool_progress_callback,
                 tool_start_callback=tool_start_callback,
                 tool_complete_callback=tool_complete_callback,
+                model_override=model_override,
             )
             if agent_ref is not None:
                 agent_ref[0] = agent
